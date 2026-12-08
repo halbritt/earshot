@@ -983,23 +983,13 @@ def test_deterministic_replay_player_recorded_scaled_and_stepped_modes(
     assert [str(r["event_id"]) for r in real_evs] == ["ev-real-1", "ev-real-2"]
 
 
-def test_coach_serve_earshot_stream_bridge_and_respeaker_ui_toggle(
-    repo_root: Path,
-    e2e_workspace: dict[str, Path],
-    mock_nemo_ws: MockNemoServer,
-    mock_peecee_bin: Path,
-    free_port_factory: Callable[[], int],
-) -> None:
-    """Verify coach serve bridges raw array capture -> earshot stream -> peecee-speech -> UI /feed."""
+def _respeaker_take(*, loopback_tail_frames: int = 0) -> bytes:
+    """~1.54 s (96 * 256 frames) of 8ch S32_LE @ 16 kHz: a quiet start, then a talker steered
+    at azimuth 100 deg. With loopback_tail_frames, the last frames also carry sound on the
+    playback loopback channels 6-7, as while the board's own speaker plays."""
     import math
     import struct
-    import sys
 
-    earshot_bin = resolve_earshot_cmd(repo_root)[0]
-    array_toml = repo_root / "arrays" / "respeaker-core-v2.toml"
-    raw_file = e2e_workspace["root"] / "respeaker_synth.raw"
-
-    # Synthesize ~1.54s (96 * 256 frames) of 8ch S32_LE @ 16kHz steered at azimuth 100 deg.
     mic_pos = [
         (0.0401, 0.0231, 0.0),
         (0.0401, -0.0231, 0.0),
@@ -1024,8 +1014,26 @@ def test_coach_serve_earshot_stream_bridge_and_respeaker_ui_toggle(
                 math.sin(2.0 * math.pi * 700.0 * pt) + 0.7 * math.sin(2.0 * math.pi * 1400.0 * pt)
             )
             ch[m] = max(-2_147_483_648, min(2_147_483_647, int(s * 2_147_483_647.0)))
+        if f >= total_frames - loopback_tail_frames:
+            ch[6] = ch[7] = int(0.1 * math.sin(2.0 * math.pi * 440.0 * t) * 2_147_483_647.0)
         buf.extend(struct.pack("<8i", *ch))
-    raw_file.write_bytes(bytes(buf))
+    return bytes(buf)
+
+
+def test_coach_serve_earshot_stream_bridge_and_respeaker_ui_toggle(
+    repo_root: Path,
+    e2e_workspace: dict[str, Path],
+    mock_nemo_ws: MockNemoServer,
+    mock_peecee_bin: Path,
+    free_port_factory: Callable[[], int],
+) -> None:
+    """Verify coach serve bridges raw array capture -> earshot stream -> peecee-speech -> UI /feed."""
+    import sys
+
+    earshot_bin = resolve_earshot_cmd(repo_root)[0]
+    array_toml = repo_root / "arrays" / "respeaker-core-v2.toml"
+    raw_file = e2e_workspace["root"] / "respeaker_synth.raw"
+    raw_file.write_bytes(_respeaker_take())
 
     cap_script = e2e_workspace["root"] / "cap_feed.py"
     cap_script.write_text(
@@ -1133,3 +1141,519 @@ def test_coach_serve_earshot_stream_bridge_and_respeaker_ui_toggle(
             return rs.get("enabled") is False and rs.get("status") == "disabled"
 
         _wait_until(_is_muted, timeout=5.0, msg="toggle_respeaker mute")
+
+
+# ---- coach serve with a board: shared and exclusive capture (EARSHOT-9) ----------------------
+#
+# A fake ssh first on PATH stands in for the board's login: it appends every call (time, pid,
+# arguments) to calls.jsonl and answers the probe ("true") and the restore call at once. Each
+# capture call does what the next step of plan.json says (the last step repeats):
+#   refuse   - "connect: Connection refused" on standard error, exit 1 (the array tap is off)
+#   stream   - the synthetic take, then stay open
+#   half     - the first half of the take, then exit (the stream ends in the middle)
+#   linger   - the take, then exit 2 s later
+#   loopback - the take ending with its loopback channels active, stay open; once the file "go"
+#              exists, 2 s without loopback, and stay open
+# With {"host": "off"} every call exits 255, as for a board that does not answer.
+# --earshot-bin is a wrapper that records its arguments and runs the real earshot binary.
+
+_FAKE_SSH = """#!{python}
+import json, os, sys, time
+from pathlib import Path
+
+d = Path({board!r})
+argv = sys.argv[1:]
+remote = argv[-1] if argv else ""
+with open(d / "calls.jsonl", "a", encoding="utf-8") as f:
+    f.write(json.dumps({{"t": time.time(), "pid": os.getpid(), "argv": argv}}) + "\\n")
+plan = json.loads((d / "plan.json").read_text(encoding="utf-8"))
+if plan.get("host") == "off":
+    sys.exit(255)
+if remote == "true" or ("systemctl start" in remote and "systemctl stop" not in remote):
+    sys.exit(0)  # the probe, or the restore call after an exclusive capture
+with open(d / "captures", "a+", encoding="utf-8") as f:
+    f.write("x\\n")
+    f.seek(0)
+    n = len(f.readlines())
+steps = plan["captures"]
+step = steps[min(n, len(steps)) - 1]
+out = sys.stdout.buffer
+
+
+def hold():
+    while True:
+        time.sleep(1)
+
+
+if step == "refuse":
+    sys.stderr.write("connect: Connection refused\\n")
+    sys.exit(1)
+take = (d / "take.raw").read_bytes()
+if step == "half":
+    out.write(take[: len(take) // 2 // 32 * 32])
+    out.flush()
+    sys.exit(0)
+if step == "loopback":
+    out.write((d / "take_loopback.raw").read_bytes())
+    out.flush()
+    while not (d / "go").exists():
+        time.sleep(0.05)
+    out.write(bytes(32 * 16000 * 2))
+    out.flush()
+    hold()
+out.write(take)
+out.flush()
+if step == "linger":
+    time.sleep(2)
+    sys.exit(0)
+hold()
+"""
+
+_EARSHOT_WRAPPER = """#!{python}
+import json, os, sys
+
+with open({log!r}, "a", encoding="utf-8") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+os.execv({real!r}, [{real!r}, *sys.argv[1:]])
+"""
+
+_TAP_REFUSED = "Board on; array tap not answering (rsp-stt stopped or tap off)"
+
+
+def _is_restore(remote: str) -> bool:
+    """The call that starts rsp-stt again (exclusive mode's capture names it only in a trap)."""
+    return "systemctl start" in remote and "systemctl stop" not in remote
+
+
+class _Board:
+    """The fake board's records and the coach's feed."""
+
+    def __init__(self, board: Path, port: int) -> None:
+        self.dir = board
+        self.port = port
+
+    def feed(self) -> dict[str, Any]:
+        import httpx
+
+        r = httpx.get(f"http://127.0.0.1:{self.port}/feed?token=tok-board", timeout=2.0)
+        return dict(r.json()) if r.status_code == 200 else {}
+
+    def respeaker(self) -> dict[str, Any]:
+        return dict(self.feed().get("respeaker") or {})
+
+    def calls(self) -> list[dict[str, Any]]:
+        path = self.dir / "calls.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+    def captures(self) -> list[dict[str, Any]]:
+        return [
+            c for c in self.calls() if c["argv"][-1] != "true" and not _is_restore(c["argv"][-1])
+        ]
+
+    def earshot_runs(self) -> list[list[str]]:
+        path = self.dir / "earshot.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+    def toggle(self, enabled: bool) -> None:
+        from websockets.asyncio.client import connect as ws_connect
+
+        async def _send() -> None:
+            async with ws_connect(f"ws://127.0.0.1:{self.port}/ws?token=tok-board") as ws:
+                await ws.recv()
+                await ws.send(
+                    json.dumps({"type": "action", "action": "toggle_respeaker", "enabled": enabled})
+                )
+                await asyncio.sleep(0.05)
+
+        asyncio.run(_send())
+
+
+def _make_board(root: Path, repo_root: Path, plan: dict[str, Any]) -> Path:
+    import sys
+
+    board = root / "board"
+    board.mkdir()
+    (board / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    (board / "take.raw").write_bytes(_respeaker_take())
+    (board / "take_loopback.raw").write_bytes(_respeaker_take(loopback_tail_frames=16 * 256))
+    ssh = board / "ssh"
+    ssh.write_text(_FAKE_SSH.format(python=sys.executable, board=str(board)), encoding="utf-8")
+    ssh.chmod(0o755)
+    wrapper = board / "earshot"
+    wrapper.write_text(
+        _EARSHOT_WRAPPER.format(
+            python=sys.executable,
+            log=str(board / "earshot.jsonl"),
+            real=resolve_earshot_cmd(repo_root)[0],
+        ),
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    return board
+
+
+def _board_coach_args(
+    e2e_workspace: dict[str, Path], repo_root: Path, board: Path, mock_nemo_ws: MockNemoServer
+) -> list[str]:
+    brief_path = write_brief_json(
+        e2e_workspace["brief_path"], build_session_brief(session_id="sess-board-capture")
+    )
+    return [
+        "--brief",
+        str(brief_path),
+        "--policy",
+        str(e2e_workspace["policy_path"]),
+        "--db",
+        str(e2e_workspace["db_path"]),
+        "--source",
+        "peecee",
+        "--ws-url",
+        mock_nemo_ws.url,
+        "--respeaker-host",
+        "board.example",
+        "--earshot-array",
+        str(repo_root / "arrays" / "respeaker-core-v2.toml"),
+        "--earshot-bin",
+        str(board / "earshot"),
+        "--ui-token",
+        "tok-board",
+    ]
+
+
+def _board_env(board: Path, mock_nemo_ws: MockNemoServer, mock_peecee_bin: Path) -> dict[str, str]:
+    env = build_coach_test_env(peecee_bin=mock_peecee_bin, nemo_ws_url=mock_nemo_ws.url)
+    env["PATH"] = f"{board}{os.pathsep}{env['PATH']}"
+    env.pop("COACH_RESPEAKER_CAPTURE", None)
+    env.pop("COACH_RESPEAKER_TAP", None)
+    return env
+
+
+def _rollback_turn(mock_nemo_ws: MockNemoServer) -> None:
+    mock_nemo_ws.set_config(
+        MockNemoConfig(
+            sample_rate=16000,
+            script=[
+                ScriptedTurn(
+                    trigger_after_frames=3,
+                    deltas=["Someone"],
+                    transcript="Someone should own the rollback plan",
+                    words=[
+                        MockWord("Someone", 0.0, 0.25, speaker=1),
+                        MockWord("should", 0.25, 0.45, speaker=1),
+                        MockWord("own", 0.45, 0.65, speaker=1),
+                        MockWord("the", 0.65, 0.80, speaker=1),
+                        MockWord("rollback", 0.80, 1.15, speaker=1),
+                        MockWord("plan", 1.15, 1.40, speaker=1),
+                    ],
+                )
+            ],
+        )
+    )
+
+
+def _run_board_coach(
+    repo_root: Path,
+    e2e_workspace: dict[str, Path],
+    mock_nemo_ws: MockNemoServer,
+    mock_peecee_bin: Path,
+    free_port_factory: Callable[[], int],
+    plan: dict[str, Any],
+    script: Callable[[_Board], None],
+    *,
+    extra_args: tuple[str, ...] = (),
+    extra_env: dict[str, str] | None = None,
+) -> _Board:
+    """Run coach serve against the fake board, with script(board) driving it, then stop the
+    coach with SIGTERM. Returns the board, whose records then cover the whole run."""
+    board_dir = _make_board(e2e_workspace["root"], repo_root, plan)
+    _rollback_turn(mock_nemo_ws)
+    port = free_port_factory()
+    env = _board_env(board_dir, mock_nemo_ws, mock_peecee_bin)
+    env.update(extra_env or {})
+    board = _Board(board_dir, port)
+    with start_coach_process(
+        "serve",
+        [
+            *_board_coach_args(e2e_workspace, repo_root, board_dir, mock_nemo_ws),
+            "--peecee-cmd",
+            str(mock_peecee_bin),
+            "--ui-port",
+            str(port),
+            *extra_args,
+        ],
+        env=env,
+        ready_url=f"http://127.0.0.1:{port}/health?token=tok-board",
+        startup_timeout=10.0,
+    ):
+        script(board)
+    return board
+
+
+def _no_systemctl(board: _Board) -> None:
+    calls = board.calls()
+    assert calls, "the coach never called ssh"
+    for c in calls:
+        assert "systemctl" not in " ".join(c["argv"]), c
+
+
+def test_coach_respeaker_shared_by_default_reads_the_tap_and_never_runs_systemctl(
+    repo_root: Path,
+    e2e_workspace: dict[str, Path],
+    mock_nemo_ws: MockNemoServer,
+    mock_peecee_bin: Path,
+    free_port_factory: Callable[[], int],
+) -> None:
+    """No --respeaker-capture: the coach reads the array tap over SSH, earshot gets
+    --mute-playback, the feed says it shares the board with the assistant, and the ReSpeaker
+    button still mutes (the capture process is gone). From start to after SIGTERM, no ssh call
+    holds the word systemctl."""
+    seen: dict[str, Any] = {}
+
+    def script(board: _Board) -> None:
+        def streaming() -> bool:
+            d = board.feed()
+            rs = d.get("respeaker") or {}
+            segs = d.get("segments") or []
+            return (
+                rs.get("status") == "streaming"
+                and rs.get("capture") == "shared"
+                and "shared with the assistant" in str(rs.get("detail"))
+                and rs.get("steer_deg") == 100.0
+                and any("rollback" in s.get("text", "") for s in segs)
+            )
+
+        _wait_until(
+            streaming, timeout=15.0, msg="shared capture streams with the recogniser's text"
+        )
+        seen["detail"] = board.respeaker()["detail"]
+        (capture,) = board.captures()
+        board.toggle(False)
+
+        def muted() -> bool:
+            rs = board.respeaker()
+            return rs.get("status") == "disabled" and _pid_dead(int(capture["pid"]))
+
+        _wait_until(muted, timeout=5.0, msg="the ReSpeaker button stops the capture")
+
+    board = _run_board_coach(
+        repo_root,
+        e2e_workspace,
+        mock_nemo_ws,
+        mock_peecee_bin,
+        free_port_factory,
+        {"captures": ["stream"]},
+        script,
+    )
+    assert seen["detail"].startswith("Live · shared with the assistant · beam 100°")
+    (capture,) = board.captures()
+    assert capture["argv"][-2:] == [
+        "board.example",
+        "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8913 && exec cat <&3'",
+    ]
+    assert all("--mute-playback" in run for run in board.earshot_runs())
+    _no_systemctl(board)
+
+
+def test_coach_respeaker_tap_refusal_backs_off_and_a_stream_resets_the_wait(
+    repo_root: Path,
+    e2e_workspace: dict[str, Path],
+    mock_nemo_ws: MockNemoServer,
+    mock_peecee_bin: Path,
+    free_port_factory: Callable[[], int],
+) -> None:
+    """The board answers SSH but its tap refuses: the status waits with the tap text, and the
+    wait between tries doubles up to its cap (2.5 s to 30 s, scaled by 0.05 here). A stream
+    that ends in the middle is reconnected, and after it the wait starts small again. No call
+    holds systemctl."""
+    scale = 0.05
+    seen: dict[str, Any] = {}
+
+    def script(board: _Board) -> None:
+        def refused() -> bool:
+            rs = board.respeaker()
+            return rs.get("status") == "waiting" and rs.get("detail") == _TAP_REFUSED
+
+        _wait_until(refused, timeout=10.0, msg="the tap-refused status")
+        seen["capture"] = board.respeaker().get("capture")
+        # It keeps saying so across the next tries (the third, fourth and fifth), not flicking
+        # back to "Waiting for" or "Starting" while it probes and retries.
+        details = set()
+        while len(board.captures()) < 5:
+            details.add((board.respeaker().get("status"), board.respeaker().get("detail")))
+            time.sleep(0.02)
+        seen["details"] = details
+        _wait_until(lambda: len(board.captures()) >= 10, timeout=30.0, msg="ten capture calls")
+
+    board = _run_board_coach(
+        repo_root,
+        e2e_workspace,
+        mock_nemo_ws,
+        mock_peecee_bin,
+        free_port_factory,
+        {"captures": ["refuse"] * 6 + ["half"] + ["refuse"] * 3},
+        script,
+        extra_env={"COACH_RESPEAKER_BACKOFF_SCALE": str(scale)},
+    )
+    assert seen["capture"] == "shared"
+    assert seen["details"] == {("waiting", _TAP_REFUSED)}, seen["details"]
+    t = [c["t"] for c in board.captures()]
+    gaps = [b - a for a, b in zip(t, t[1:], strict=False)]
+    # gaps[0..5] follow refusals 1..6 (waits 0.125, 0.25, 0.5, 1.0, 1.5, 1.5 s, plus the probe
+    # and earshot's start); gaps[6] follows the half stream; gaps[7] the first refusal after it.
+    assert gaps[2] > gaps[0] and gaps[3] > gaps[1], gaps
+    assert all(g >= 2.5 * scale for g in gaps), gaps
+    assert max(gaps[:6]) < 30.0 * scale + 0.9, gaps  # capped: an uncapped sixth wait is 3.0 s
+    assert gaps[7] < gaps[3], gaps  # the stream delivered sound: small again
+    _no_systemctl(board)
+
+
+def test_coach_respeaker_host_off_waits_and_the_ui_answers(
+    repo_root: Path,
+    e2e_workspace: dict[str, Path],
+    mock_nemo_ws: MockNemoServer,
+    mock_peecee_bin: Path,
+    free_port_factory: Callable[[], int],
+) -> None:
+    import httpx
+
+    def script(board: _Board) -> None:
+        def waiting() -> bool:
+            rs = board.respeaker()
+            return rs.get("status") == "waiting" and str(rs.get("detail")).startswith(
+                "Waiting for board.example"
+            )
+
+        _wait_until(waiting, timeout=10.0, msg="waiting for the board")
+        _wait_until(lambda: len(board.calls()) >= 2, timeout=10.0, msg="a second probe")
+        base = f"http://127.0.0.1:{board.port}"
+        assert httpx.get(f"{base}/health?token=tok-board", timeout=2.0).status_code == 200
+        assert httpx.get(f"{base}/feed?token=tok-board", timeout=2.0).status_code == 200
+
+    board = _run_board_coach(
+        repo_root,
+        e2e_workspace,
+        mock_nemo_ws,
+        mock_peecee_bin,
+        free_port_factory,
+        {"host": "off", "captures": ["stream"]},
+        script,
+    )
+    assert board.captures() == [] and board.earshot_runs() == []
+    assert all(c["argv"][-1] == "true" for c in board.calls())
+
+
+def test_coach_respeaker_exclusive_stops_and_starts_rsp_stt(
+    repo_root: Path,
+    e2e_workspace: dict[str, Path],
+    mock_nemo_ws: MockNemoServer,
+    mock_peecee_bin: Path,
+    free_port_factory: Callable[[], int],
+) -> None:
+    seen: dict[str, Any] = {}
+
+    def script(board: _Board) -> None:
+        def stopped() -> bool:
+            rs = board.respeaker()
+            return (
+                rs.get("status") == "streaming"
+                and rs.get("capture") == "exclusive"
+                and "assistant stopped" in str(rs.get("detail"))
+            )
+
+        _wait_until(stopped, timeout=15.0, msg="exclusive capture streams")
+        seen["detail"] = board.respeaker()["detail"]
+
+        def restarted() -> bool:
+            return any(_is_restore(c["argv"][-1]) for c in board.calls())
+
+        _wait_until(restarted, timeout=10.0, msg="rsp-stt started again after the stream")
+
+    board = _run_board_coach(
+        repo_root,
+        e2e_workspace,
+        mock_nemo_ws,
+        mock_peecee_bin,
+        free_port_factory,
+        {"captures": ["linger"]},
+        script,
+        extra_args=("--respeaker-capture", "exclusive"),
+    )
+    assert seen["detail"].startswith("Live · assistant stopped · beam")
+    calls = [c["argv"][-1] for c in board.calls()]
+    first = next(i for i, c in enumerate(calls) if "systemctl stop rsp-stt.service" in c)
+    restores = [c for c in calls[first + 1 :] if _is_restore(c)]
+    assert restores and "systemctl start rsp-stt.service" in restores[0]
+    runs = board.earshot_runs()
+    assert runs and all("--mute-playback" not in run for run in runs)
+
+
+def test_coach_respeaker_board_speaking_is_muted_and_settles_back_on_the_beam(
+    repo_root: Path,
+    e2e_workspace: dict[str, Path],
+    mock_nemo_ws: MockNemoServer,
+    mock_peecee_bin: Path,
+    free_port_factory: Callable[[], int],
+) -> None:
+    """A take that ends with its loopback channels active: the detail settles on the board
+    speaking (muted). The same take followed by 2 s without loopback: it settles on the beam."""
+
+    def settled(board: _Board, cond: Callable[[str], bool], msg: str) -> str:
+        def holds() -> bool:
+            first = str(board.respeaker().get("detail"))
+            if not cond(first):
+                return False
+            time.sleep(0.6)
+            return str(board.respeaker().get("detail")) == first
+
+        _wait_until(holds, timeout=15.0, msg=msg)
+        return str(board.respeaker().get("detail"))
+
+    seen: dict[str, str] = {}
+
+    def script(board: _Board) -> None:
+        seen["speaking"] = settled(
+            board, lambda d: d == "Live · board speaking (muted)", "the board-speaking detail"
+        )
+        (board.dir / "go").touch()
+        seen["beam"] = settled(
+            board, lambda d: d.startswith("Live · shared with the assistant · beam "), "the beam"
+        )
+
+    _run_board_coach(
+        repo_root,
+        e2e_workspace,
+        mock_nemo_ws,
+        mock_peecee_bin,
+        free_port_factory,
+        {"captures": ["loopback"]},
+        script,
+    )
+    assert seen["speaking"] == "Live · board speaking (muted)"
+    assert seen["beam"].startswith("Live · shared with the assistant · beam ")
+
+
+def test_coach_respeaker_tap_must_be_a_loopback_address(
+    repo_root: Path,
+    e2e_workspace: dict[str, Path],
+    mock_nemo_ws: MockNemoServer,
+    mock_peecee_bin: Path,
+) -> None:
+    """A tap that is not a loopback HOST:PORT is a usage error before any ssh call, from the
+    option and from COACH_RESPEAKER_TAP alike."""
+    board = _make_board(e2e_workspace["root"], repo_root, {"captures": ["stream"]})
+    args = _board_coach_args(e2e_workspace, repo_root, board, mock_nemo_ws)
+    env = _board_env(board, mock_nemo_ws, mock_peecee_bin)
+    cases = [
+        (["--respeaker-tap", "0.0.0.0:8913"], {}),
+        (["--respeaker-tap", "127.0.0.1:8913; reboot"], {}),
+        ([], {"COACH_RESPEAKER_TAP": "board.example:8913"}),
+    ]
+    for extra, extra_env in cases:
+        result = run_coach("serve", [*args, *extra], env={**env, **extra_env}, timeout=20.0)
+        assert result.returncode == 2, (extra, extra_env, result.stderr)
+        assert "--respeaker-tap" in result.stderr and "loopback" in result.stderr, result.stderr
+    assert not (board / "calls.jsonl").exists()

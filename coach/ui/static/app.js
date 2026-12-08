@@ -124,9 +124,10 @@
     } else if (st === "streaming" || st === "paused") {
       btnRespeaker.textContent = "ReSpeaker: " + String(rs.detail || st);
     } else if (st === "connecting") {
-      btnRespeaker.textContent = "ReSpeaker: Connecting...";
+      btnRespeaker.textContent = "ReSpeaker: " + String(rs.detail || "Connecting...");
     } else {
-      btnRespeaker.textContent = "ReSpeaker: Waiting for device...";
+      // The coach's own words for why it waits (no SSH answer, the board's array tap off, ...).
+      btnRespeaker.textContent = "ReSpeaker: " + String(rs.detail || "Waiting for device...");
     }
     if (activeAudioMode === "idle") {
       if (st === "streaming" && rs.enabled) {

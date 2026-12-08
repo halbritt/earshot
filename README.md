@@ -26,7 +26,7 @@ Two-layer live conversation audio front end and conversation coach:
 
 Install/sync Python dependencies with `uv sync --frozen`, then invoke `uv run coach <subcommand>`:
 
-- `coach serve --brief <brief.json> --policy <policy.yaml> --db <coach.db> [--source peecee|deepgram|replay] [--stream-file <path>] [--ws-url <url>] [--respeaker-host <hosts>] [--respeaker-via <ssh_host>] [--earshot-array <toml>] [--ui-port <port>] [--local-only]`: runs the 5-task `asyncio` runtime and private `127.0.0.1` token-gated Card UI.
+- `coach serve --brief <brief.json> --policy <policy.yaml> --db <coach.db> [--source peecee|deepgram|replay] [--stream-file <path>] [--ws-url <url>] [--respeaker-host <hosts>] [--respeaker-via <ssh_host>] [--respeaker-capture shared|exclusive] [--respeaker-tap <host:port>] [--earshot-array <toml>] [--ui-port <port>] [--local-only]`: runs the 5-task `asyncio` runtime and private `127.0.0.1` token-gated Card UI.
 - `coach replay --session <jsonl|db> --policy <policy.yaml> [--db <coach.db>] [--labels <labels.jsonl>] [--split-by conversation|series] [--eval-log <path>] [--sweep-t-display <csv>] [--json]`: deterministic policy-level replay and validity-interval opportunity matching.
 - `coach diff --db <coach.db> --run-a <id> --run-b <id> [--labels <labels.jsonl>] [--bootstrap] [--json]`: compares gained/lost/changed cards across two runs, with optional paired conversation bootstrap.
 - `coach report --db <coach.db> --session <id> [--run-id <id>] [--json]`: generates per-session report and checks all 6 §13.2 conservation invariants.
@@ -36,6 +36,36 @@ Install/sync Python dependencies with `uv sync --frozen`, then invoke `uv run co
 - `coach train --data <jsonl> --out <model_dir> [--backend embed_logreg|modernbert]`: trains `EmbedLogRegClassifier` or optional `ModernBERT`.
 - `coach calibrate --data <labels.jsonl> --classifier <name> --mode <mode> --out <cal.json>`: fits per-head Platt calibration (requires `sample_source == "random"`).
 - `coach delete-session --db <coach.db> --session <id>`: §14.2 session text deletion with WAL checkpoint + `VACUUM`, preserving nulled decision metadata.
+
+### ReSpeaker capture
+
+With `--respeaker-host`, `coach serve` streams the board's microphone array through
+`earshot stream` into the speech recogniser, over the SSH login to the board
+(`--respeaker-via` adds a jump host). Two modes:
+
+- **shared** (the default): the coach reads the board's array tap, which `rsp-stt` serves on
+  the board's loopback, with the remote command
+  `bash -c 'exec 3<>/dev/tcp/127.0.0.1/8913 && exec cat <&3'`. The voice assistant on
+  `rsp-stt` keeps running; the coach never runs `systemctl` on the board in this mode, not at
+  exit and not after an error. `earshot stream` gets `--mute-playback`, so the coach hears
+  nothing while the board's own speaker plays. When the board answers SSH but the tap does
+  not, the status says `Board on; array tap not answering (rsp-stt stopped or tap off)`, and
+  the coach tries again after 2.5 s, waiting twice as long each time up to 30 s, and from
+  2.5 s again after a stream that delivered sound.
+- **exclusive**: the coach stops `rsp-stt.service`, records the array itself and starts the
+  service again when the stream ends. The assistant does not run meanwhile.
+
+The status line in the UI says which: `Live · shared with the assistant · beam 100°`,
+`Live · board speaking (muted)` or `Live · assistant stopped · beam 100°`.
+
+- `--respeaker-capture shared|exclusive` (environment `COACH_RESPEAKER_CAPTURE`, default
+  `shared`).
+- `--respeaker-tap HOST:PORT` (environment `COACH_RESPEAKER_TAP`, default `127.0.0.1:8913`):
+  where the tap listens on the board. Only a loopback address is accepted; anything else is a
+  usage error.
+
+`--earshot-capture-cmd` (a local command that writes raw array frames) follows the same
+mode for `--mute-playback`.
 
 ### Environment Hooks
 

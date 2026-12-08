@@ -6,9 +6,11 @@ import argparse
 import array
 import asyncio
 import contextlib
+import ipaddress
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -690,6 +692,7 @@ async def _serve_async(args: argparse.Namespace) -> int:
     respeaker_configured = bool(respeaker_hosts_raw or capture_cmd_raw)
     respeaker_state: dict[str, Any] = {
         "configured": respeaker_configured,
+        "capture": resolve_respeaker_capture(args)[0],
         "enabled": True,
         "status": "waiting" if respeaker_configured else "disabled",
         "host": None,
@@ -868,6 +871,86 @@ _RESPEAKER_CAPTURE_SH = (
 )
 
 
+RESPEAKER_CAPTURE_MODES = ("shared", "exclusive")
+RESPEAKER_TAP_DEFAULT = "127.0.0.1:8913"
+# Shared mode: a host that answers SSH but whose capture ends without sound has its array tap
+# off. The wait before the next try starts at this and doubles up to the cap; a stream that
+# delivered sound sets it back. COACH_RESPEAKER_BACKOFF_SCALE shortens both (tests only).
+RESPEAKER_TAP_WAIT_S = 2.5
+RESPEAKER_TAP_WAIT_MAX_S = 30.0
+RESPEAKER_TAP_REFUSED = "Board on; array tap not answering (rsp-stt stopped or tap off)"
+RESPEAKER_BOARD_SPEAKING = "Live · board speaking (muted)"
+
+
+def parse_respeaker_tap(value: str) -> tuple[str, int]:
+    """HOST:PORT of the board's array tap: an IPv4 loopback address (127.0.0.0/8) and a port.
+    Anything else raises ValueError, so nothing but an address and a number reaches the
+    remote command."""
+    refused = ValueError(
+        f"{value!r} is refused: the tap must be a loopback IPv4 address and a port, "
+        "HOST:PORT such as 127.0.0.1:8913"
+    )
+    host, sep, port = value.strip().rpartition(":")
+    if not sep or not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+        raise refused
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        raise refused from None
+    if ip.version != 4 or not ip.is_loopback:
+        raise refused
+    return str(ip), int(port)
+
+
+def resolve_respeaker_capture(args: argparse.Namespace) -> tuple[str, tuple[str, int]]:
+    """The capture mode and the array tap from the options, else COACH_RESPEAKER_CAPTURE and
+    COACH_RESPEAKER_TAP, else shared and 127.0.0.1:8913. Raises ValueError for a bad value."""
+    mode = (
+        getattr(args, "respeaker_capture", None)
+        or os.environ.get("COACH_RESPEAKER_CAPTURE", "")
+        or "shared"
+    ).strip()
+    if mode not in RESPEAKER_CAPTURE_MODES:
+        raise ValueError(f"capture mode {mode!r}: choose shared or exclusive")
+    tap = (
+        getattr(args, "respeaker_tap", None)
+        or os.environ.get("COACH_RESPEAKER_TAP", "")
+        or RESPEAKER_TAP_DEFAULT
+    )
+    return mode, parse_respeaker_tap(tap)
+
+
+def _respeaker_tap_cmd(host: str, port: int) -> str:
+    """The remote command of shared mode: read the board's array tap, nothing else."""
+    return "bash -c " + shlex.quote(f"exec 3<>/dev/tcp/{host}/{port} && exec cat <&3")
+
+
+def _respeaker_backoff_scale() -> float:
+    try:
+        scale = float(os.environ.get("COACH_RESPEAKER_BACKOFF_SCALE", "1") or "1")
+    except ValueError:
+        return 1.0
+    return scale if math.isfinite(scale) and 0.0 < scale <= 1.0 else 1.0
+
+
+def _respeaker_live_detail(
+    respeaker_state: Mapping[str, Any], latest_gate: Mapping[str, Any], *, mode: str, local: bool
+) -> str:
+    """The streaming status text: the mode and the beam, or that the board's own speaker plays
+    and earshot's output is muted (shared mode passes --mute-playback). A local capture command
+    names no assistant: the coach neither shares nor stops one there."""
+    if mode == "shared" and latest_gate.get("playback_active"):
+        return RESPEAKER_BOARD_SPEAKING
+    steer = respeaker_state.get("steer_deg")
+    az = respeaker_state.get("azimuth_deg")
+    steer_txt = f"beam {steer:.0f}°" if isinstance(steer, (int, float)) else "beam auto"
+    az_txt = f" · az {az:.0f}°" if isinstance(az, (int, float)) else ""
+    where = ""
+    if not local:
+        where = "shared with the assistant · " if mode == "shared" else "assistant stopped · "
+    return f"Live · {where}{steer_txt}{az_txt}"
+
+
 def _resolve_earshot_bin(explicit: str | None) -> Path:
     if explicit:
         return Path(explicit)
@@ -963,6 +1046,7 @@ async def _read_earshot_stderr(
     respeaker_state: dict[str, Any],
     latest_gate: dict[str, Any],
     stop_event: asyncio.Event,
+    describe: Callable[[], str],
 ) -> None:
     while not stop_event.is_set():
         raw = await ear_stderr.readline()
@@ -989,6 +1073,8 @@ async def _read_earshot_stderr(
         respeaker_state["azimuth_deg"] = latest_gate["azimuth_deg"]
         respeaker_state["level_db"] = latest_gate["level_db"]
         respeaker_state["speech_active"] = latest_gate["speech_active"]
+        if respeaker_state.get("status") == "streaming":
+            respeaker_state["detail"] = describe()
         if az is not None and ct is not None:
             binder.feed_direction(
                 DirectionSample(
@@ -1009,6 +1095,7 @@ async def _pump_earshot_stdout(
     ui_activity: dict[str, float],
     audio_stats: dict[str, int],
     stop_event: asyncio.Event,
+    describe: Callable[[], str],
 ) -> None:
     buf = bytearray()
     while not stop_event.is_set() and respeaker_state.get("enabled", True):
@@ -1031,12 +1118,8 @@ async def _pump_earshot_stdout(
                 respeaker_state["detail"] = f"Coach mode: {controller.mode}"
                 continue
             audio_stats["bytes"] = audio_stats.get("bytes", 0) + len(frame)
-            steer = respeaker_state.get("steer_deg")
-            az = respeaker_state.get("azimuth_deg")
-            steer_txt = f"beam {steer:.0f}°" if isinstance(steer, (int, float)) else "beam auto"
-            az_txt = f" · az {az:.0f}°" if isinstance(az, (int, float)) else ""
             respeaker_state["status"] = "streaming"
-            respeaker_state["detail"] = f"Live · {steer_txt}{az_txt}"
+            respeaker_state["detail"] = describe()
             gate = EarshotGateSample(
                 at_ms=adapter.total_sent_ms,
                 speech_active=bool(latest_gate["speech_active"]),
@@ -1049,11 +1132,14 @@ async def _pump_earshot_stdout(
             await adapter.send_audio_pcm16(frame, gate=gate, pace_realtime=False, pad_last=False)
 
 
-async def _drain_stream_eof(stream: asyncio.StreamReader | None) -> None:
+async def _keep_last_line(stream: asyncio.StreamReader | None, capture: dict[str, Any]) -> None:
+    """Read the capture's standard error to its end, keeping only its last line, for the log."""
     if stream is None:
         return
-    while await stream.readline():
-        pass
+    while raw := await stream.readline():
+        line = raw.decode("utf-8", errors="replace").strip()
+        if line:
+            capture["last_error"] = line[:300]
 
 
 async def _pump_cap_to_earshot(
@@ -1061,12 +1147,14 @@ async def _pump_cap_to_earshot(
     ear_stdin: asyncio.StreamWriter,
     respeaker_state: dict[str, Any],
     stop_event: asyncio.Event,
+    capture: dict[str, Any],
 ) -> None:
     try:
         while not stop_event.is_set() and respeaker_state.get("enabled", True):
             raw = await cap_stdout.read(8192)
             if not raw:
                 break
+            capture["bytes"] += len(raw)
             ear_stdin.write(raw)
             await ear_stdin.drain()
     except BrokenPipeError, OSError:
@@ -1088,7 +1176,13 @@ async def _run_respeaker_earshot_session(
     ui_activity: dict[str, float],
     audio_stats: dict[str, int],
     stop_event: asyncio.Event,
-) -> None:
+    mode: str,
+    local: bool,
+) -> tuple[int, bool]:
+    """One capture piped through earshot stream into the recogniser, until either ends.
+    Returns how many bytes the capture delivered and whether its output ended by itself (not
+    earshot ending first, a mute or a stop); logs the bytes and the capture's last line of
+    standard error (never shown in the UI)."""
     cap_proc = await asyncio.create_subprocess_exec(
         *cap_cmd,
         stdin=asyncio.subprocess.DEVNULL,
@@ -1103,6 +1197,7 @@ async def _run_respeaker_earshot_session(
         array_path,
         "--steer",
         "auto",
+        *(["--mute-playback"] if mode == "shared" else []),
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -1118,14 +1213,23 @@ async def _run_respeaker_earshot_session(
         "contrast": None,
         "level_db": -90.0,
     }
+    capture: dict[str, Any] = {"bytes": 0, "last_error": ""}
+
+    def describe() -> str:
+        return _respeaker_live_detail(respeaker_state, latest_gate, mode=mode, local=local)
+
+    # The capture's standard error is read beside the session, not as one of its ends: a
+    # capture that exits is over when its standard output is, after the pump has read it.
+    errors = asyncio.create_task(_keep_last_line(cap_proc.stderr, capture))
     tasks = [
         asyncio.create_task(
-            _pump_cap_to_earshot(cap_proc.stdout, ear_proc.stdin, respeaker_state, stop_event)
+            _pump_cap_to_earshot(
+                cap_proc.stdout, ear_proc.stdin, respeaker_state, stop_event, capture
+            )
         ),
-        asyncio.create_task(_drain_stream_eof(cap_proc.stderr)),
         asyncio.create_task(
             _read_earshot_stderr(
-                ear_proc.stderr, adapter, binder, respeaker_state, latest_gate, stop_event
+                ear_proc.stderr, adapter, binder, respeaker_state, latest_gate, stop_event, describe
             )
         ),
         asyncio.create_task(
@@ -1138,11 +1242,16 @@ async def _run_respeaker_earshot_session(
                 ui_activity,
                 audio_stats,
                 stop_event,
+                describe,
             )
         ),
     ]
+    capture_ended = False
     try:
-        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        capture_ended = (
+            tasks[0] in done and not stop_event.is_set() and respeaker_state.get("enabled", True)
+        )
     finally:
         for t in tasks:
             if not t.done():
@@ -1151,6 +1260,17 @@ async def _run_respeaker_earshot_session(
             await asyncio.gather(*tasks, return_exceptions=True)
         await _terminate_proc_group(ear_proc)
         await _terminate_proc_group(cap_proc)
+        with contextlib.suppress(BaseException):
+            await asyncio.wait_for(errors, timeout=1.0)
+        if not errors.done():
+            errors.cancel()
+        last = f": {capture['last_error']}" if capture["last_error"] else ""
+        print(
+            f"ReSpeaker capture ended after {capture['bytes']} bytes{last}",
+            file=sys.stderr,
+            flush=True,
+        )
+    return int(capture["bytes"]), capture_ended
 
 
 async def _run_respeaker_earshot_loop(
@@ -1181,11 +1301,17 @@ async def _run_respeaker_earshot_loop(
         return
     earshot_bin = _resolve_earshot_bin(getattr(args, "earshot_bin", None))
     array_path = str(Path(getattr(args, "earshot_array", None) or "arrays/respeaker-core-v2.toml"))
+    mode, (tap_host, tap_port) = resolve_respeaker_capture(args)
+    respeaker_state["capture"] = mode
+    scale = _respeaker_backoff_scale()
+    tap_wait = RESPEAKER_TAP_WAIT_S * scale
+    refusing = False  # the last try reached the board but not its tap: keep saying so
 
     while not stop_event.is_set():
         if not respeaker_state.get("enabled", True):
             respeaker_state["status"] = "disabled"
             respeaker_state["detail"] = "ReSpeaker muted"
+            refusing = False
             await asyncio.sleep(0.4)
             continue
         if not earshot_bin.exists():
@@ -1198,9 +1324,10 @@ async def _run_respeaker_earshot_loop(
         if capture_cmd:
             cap_argv: list[str] = ["/bin/sh", "-c", capture_cmd]
         else:
-            respeaker_state["status"] = "waiting"
-            respeaker_state["host"] = None
-            respeaker_state["detail"] = f"Waiting for {', '.join(hosts)}..."
+            if not refusing:
+                respeaker_state["status"] = "waiting"
+                respeaker_state["host"] = None
+                respeaker_state["detail"] = f"Waiting for {', '.join(hosts)}..."
             for candidate in hosts:
                 if stop_event.is_set() or not respeaker_state.get("enabled", True):
                     break
@@ -1208,15 +1335,28 @@ async def _run_respeaker_earshot_loop(
                     chosen_host = candidate
                     break
             if chosen_host is None:
+                respeaker_state["status"] = "waiting"
+                respeaker_state["host"] = None
+                respeaker_state["detail"] = f"Waiting for {', '.join(hosts)}..."
+                refusing = False
+                tap_wait = RESPEAKER_TAP_WAIT_S * scale
                 await asyncio.sleep(2.5)
                 continue
-            cap_argv = _build_ssh_cmd(chosen_host, via, _RESPEAKER_CAPTURE_SH)
+            remote = (
+                _respeaker_tap_cmd(tap_host, tap_port)
+                if mode == "shared"
+                else _RESPEAKER_CAPTURE_SH
+            )
+            cap_argv = _build_ssh_cmd(chosen_host, via, remote)
 
-        respeaker_state["status"] = "connecting"
         respeaker_state["host"] = chosen_host or "local"
-        respeaker_state["detail"] = f"Starting earshot on {chosen_host or 'local'}..."
+        if not refusing:
+            respeaker_state["status"] = "connecting"
+            respeaker_state["detail"] = f"Starting earshot on {chosen_host or 'local'}..."
+        delivered: int | None = None
+        capture_ended = False
         try:
-            await _run_respeaker_earshot_session(
+            delivered, capture_ended = await _run_respeaker_earshot_session(
                 cap_cmd=cap_argv,
                 earshot_bin=earshot_bin,
                 array_path=array_path,
@@ -1227,14 +1367,46 @@ async def _run_respeaker_earshot_loop(
                 ui_activity=ui_activity,
                 audio_stats=audio_stats,
                 stop_event=stop_event,
+                mode=mode,
+                local=chosen_host is None,
             )
         except Exception as exc:
             respeaker_state["status"] = "waiting"
             respeaker_state["detail"] = f"ReSpeaker stream error: {exc}"
         finally:
-            if chosen_host is not None:
+            # Only exclusive mode stopped rsp-stt; shared mode never runs systemctl on the board.
+            if chosen_host is not None and mode == "exclusive":
                 await _restore_respeaker_stt(chosen_host, via)
+        if (
+            delivered == 0
+            and capture_ended  # the capture itself gave up, not earshot
+            and chosen_host is not None
+            and mode == "shared"
+            and not stop_event.is_set()
+            and respeaker_state.get("enabled", True)
+        ):
+            refusing = True
+            respeaker_state["status"] = "waiting"
+            respeaker_state["detail"] = RESPEAKER_TAP_REFUSED
+            await _respeaker_pause(tap_wait, respeaker_state, stop_event)
+            tap_wait = min(tap_wait * 2.0, RESPEAKER_TAP_WAIT_MAX_S * scale)
+            continue
+        refusing = False
+        if delivered:
+            tap_wait = RESPEAKER_TAP_WAIT_S * scale
         await asyncio.sleep(1.0)
+
+
+async def _respeaker_pause(
+    seconds: float, respeaker_state: dict[str, Any], stop_event: asyncio.Event
+) -> None:
+    """Wait, but not past a stop or a mute."""
+    end = time.monotonic() + seconds
+    while not stop_event.is_set() and respeaker_state.get("enabled", True):
+        left = end - time.monotonic()
+        if left <= 0:
+            return
+        await asyncio.sleep(min(left, 0.25))
 
 
 async def _run_serve_source(
@@ -2461,6 +2633,23 @@ def build_parser() -> argparse.ArgumentParser:
         default="arrays/respeaker-core-v2.toml",
         help="Path to earshot array layout TOML",
     )
+    p_serve.add_argument(
+        "--respeaker-capture",
+        choices=RESPEAKER_CAPTURE_MODES,
+        default=None,
+        help=(
+            "shared (default; env COACH_RESPEAKER_CAPTURE): read the board's array tap and leave "
+            "rsp-stt running; exclusive: stop rsp-stt and record the array, start it again after"
+        ),
+    )
+    p_serve.add_argument(
+        "--respeaker-tap",
+        default=None,
+        help=(
+            "Array tap on the board's loopback, HOST:PORT (default 127.0.0.1:8913; "
+            "env COACH_RESPEAKER_TAP); only a loopback address is accepted"
+        ),
+    )
     p_serve.add_argument("--earshot-bin", default=None, help="Path to earshot CLI binary")
     p_serve.add_argument(
         "--earshot-capture-cmd",
@@ -2654,6 +2843,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.command == "serve":
+        # A bad capture mode or tap is a usage error, before anything runs on the board.
+        try:
+            mode, (tap_host, tap_port) = resolve_respeaker_capture(args)
+        except ValueError as exc:
+            parser.error(f"--respeaker-capture/--respeaker-tap: {exc}")  # exits 2
+        args.respeaker_capture, args.respeaker_tap = mode, f"{tap_host}:{tap_port}"
     handler = args.handler
     return int(handler(args))
 
