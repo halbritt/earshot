@@ -88,6 +88,11 @@ enum Command {
         /// Raw interleaved input (`-` for standard input)
         #[arg(long, default_value = "-")]
         input: PathBuf,
+        /// Write silence while the device's own speaker plays: from the first hop in which a
+        /// reference channel is active until 0.512 s after the last. The output keeps its
+        /// length; without reference channels nothing is muted.
+        #[arg(long)]
+        mute_playback: bool,
     },
 }
 
@@ -271,6 +276,7 @@ fn main() -> ExitCode {
             white_noise_gain,
             gain,
             input,
+            mute_playback,
         } => stream::stream(stream::StreamConfig {
             array,
             steer,
@@ -284,6 +290,7 @@ fn main() -> ExitCode {
             white_noise_gain,
             gain,
             input,
+            mute_playback,
         }),
     };
     match done {

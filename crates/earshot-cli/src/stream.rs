@@ -17,6 +17,7 @@ const STEP: f64 = 10.0; // degrees per precomputed beam
 const PLAYING: f32 = 1e-4;
 const PLAY_HOLD: usize = 2; // intervals after playback during which room rings
 const SPEECH_HOLD: usize = 2; // hangover (~512 ms)
+const MUTE_HOLD: usize = 32; // hops after the last playing hop that --mute-playback keeps silent (0.512 s)
 
 pub struct StreamConfig {
     pub array: PathBuf,
@@ -26,6 +27,9 @@ pub struct StreamConfig {
     pub white_noise_gain: f64,
     pub gain: f64,
     pub input: PathBuf,
+    /// Write silence from the first hop in which the device plays until MUTE_HOLD hops after
+    /// the last; the stream keeps its length and timing.
+    pub mute_playback: bool,
 }
 
 fn apart(a: f64, b: f64) -> f64 {
@@ -127,6 +131,7 @@ pub fn stream_io<R: Read, W: Write, E: Write>(
     let (mut floor, mut rings, mut speech_hold) = (f64::INFINITY, 0usize, 0usize);
     let mut pending: Vec<f64> = Vec::new();
     let mut current: Option<f64> = None;
+    let (mut last_playing, mut previous_muted, mut muted_hops) = (None::<usize>, false, 0usize);
 
     for k in 0usize.. {
         if !read_hop(reader, &mut raw_hop)? {
@@ -142,14 +147,25 @@ pub fn stream_io<R: Read, W: Write, E: Write>(
             }
             a.push(&hop, &mut spectra[m]);
         }
-        playing |= (0..HOP).any(|i| layout.reference_peak(&raw_hop[i * step..(i + 1) * step]) > PLAYING);
+        let hop_playing = (0..HOP).any(|i| layout.reference_peak(&raw_hop[i * step..(i + 1) * step]) > PLAYING);
+        playing |= hop_playing;
+        if hop_playing {
+            last_playing = Some(k);
+        }
+        let hop_muted = cfg.mute_playback && last_playing.is_some_and(|p| k - p <= MUTE_HOLD);
+        muted_hops += usize::from(hop_muted);
         finder.add(&spectra);
         beams[active_idx].apply(&spectra, &mut mixed);
         synthesis.pull(&mixed, &mut out);
         if k > 0 {
-            for (i, v) in out.iter().enumerate() {
-                let s = (v * scale).round().clamp(-32768.0, 32767.0) as i16;
-                out_bytes[i * 2..(i + 1) * 2].copy_from_slice(&s.to_le_bytes());
+            // the transform answers one hop late: these are the samples of hop k - 1
+            if previous_muted {
+                out_bytes.fill(0);
+            } else {
+                for (i, v) in out.iter().enumerate() {
+                    let s = (v * scale).round().clamp(-32768.0, 32767.0) as i16;
+                    out_bytes[i * 2..(i + 1) * 2].copy_from_slice(&s.to_le_bytes());
+                }
             }
             match out_writer.write_all(&out_bytes) {
                 Ok(()) => {}
@@ -164,6 +180,7 @@ pub fn stream_io<R: Read, W: Write, E: Write>(
                 }
             }
         }
+        previous_muted = hop_muted;
         if (k + 1) % INTERVAL != 0 {
             continue;
         }
@@ -204,14 +221,17 @@ pub fn stream_io<R: Read, W: Write, E: Write>(
                 None => pending.clear(),
             }
         }
+        // an interval that was silenced throughout reports no speech and no direction; the
+        // state carried to later intervals (floor, hangover, steering) stays as it was computed
+        let all_muted = muted_hops == INTERVAL;
         write_gate_json(
             err_writer,
             &GateLine {
                 t,
-                speech_active,
+                speech_active: speech_active && !all_muted,
                 echo_residual_ok,
                 playback_active,
-                found,
+                found: if all_muted { None } else { found },
                 steer_deg: beam_degs[active_idx],
                 level_db,
             },
@@ -219,6 +239,7 @@ pub fn stream_io<R: Read, W: Write, E: Write>(
         finder.clear();
         energy = 0.0;
         playing = false;
+        muted_hops = 0;
     }
     Ok(())
 }
@@ -243,61 +264,196 @@ pub fn stream(cfg: StreamConfig) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    use std::path::Path;
 
-    #[test]
-    fn stream_steers_towards_source_and_emits_pcm16_and_jsonl() {
-        let array_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../arrays/respeaker-core-v2.toml");
-        let layout = Layout::load(&array_path).unwrap();
-        let mics = layout.array();
-        let target_az_deg = 100.0f64;
-        let el_deg = 20.0f64;
-        let total_hops = 96usize; // 6 intervals * 16 hops = 1.536 s
-        let total_frames = total_hops * HOP;
-        let speed_of_sound = 343.0f64;
-        let az = target_az_deg.to_radians();
-        let el = el_deg.to_radians();
+    fn respeaker() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../arrays/respeaker-core-v2.toml")
+    }
+
+    /// A talker at azimuth 100, 20 degrees up: a 700 + 1400 Hz tone, quiet for the first
+    /// interval and loud after it. Loopback channel 6 carries a 440 Hz tone in the hops for
+    /// which `plays` is true and is zero elsewhere.
+    fn take(total_hops: usize, plays: impl Fn(usize) -> bool) -> Vec<u8> {
+        take_talking(total_hops, plays, |h| h >= INTERVAL)
+    }
+
+    /// As `take`, with the talker loud in the hops for which `talks` is true and quiet elsewhere.
+    fn take_talking(total_hops: usize, plays: impl Fn(usize) -> bool, talks: impl Fn(usize) -> bool) -> Vec<u8> {
+        let layout = Layout::load(&respeaker()).unwrap();
+        let (az, el) = (100.0f64.to_radians(), 20.0f64.to_radians());
         let dir = [az.cos() * el.cos(), az.sin() * el.cos(), el.sin()];
-
-        let mut raw = Vec::with_capacity(total_frames * layout.frame_bytes());
-        for f in 0..total_frames {
+        let speed_of_sound = 343.0f64;
+        let mut raw = Vec::with_capacity(total_hops * HOP * layout.frame_bytes());
+        for f in 0..total_hops * HOP {
             let t = f as f64 / layout.rate as f64;
             let mut ch = [0i32; 8];
             for mic in &layout.mic {
                 let p = mic.position;
                 let tau = (p[0] * dir[0] + p[1] * dir[1] + p[2] * dir[2]) / speed_of_sound;
                 let phase_t = t + tau;
-                // First 16 hops (256 ms) quiet ambient floor, then active 700 + 1400 Hz speech-band tone.
-                let amp = if f < INTERVAL * HOP { 0.002 } else { 0.25 };
+                // quiet ambient floor, or an active 700 + 1400 Hz speech-band tone
+                let amp = if talks(f / HOP) { 0.25 } else { 0.002 };
                 let s = amp
                     * ((2.0 * std::f64::consts::PI * 700.0 * phase_t).sin()
                         + 0.7 * (2.0 * std::f64::consts::PI * 1400.0 * phase_t).sin());
                 ch[mic.channel] = (s * 2_147_483_647.0).clamp(-2_147_483_648.0, 2_147_483_647.0) as i32;
             }
-            let _ = &mics;
+            if plays(f / HOP) {
+                ch[6] = (0.3 * (2.0 * std::f64::consts::PI * 440.0 * t).sin() * 2_147_483_647.0) as i32;
+            }
             for v in ch {
                 raw.extend_from_slice(&v.to_le_bytes());
             }
         }
+        raw
+    }
 
+    fn run(array: &Path, raw: &[u8], mute_playback: bool) -> (Vec<u8>, Vec<String>) {
         let cfg = StreamConfig {
-            array: array_path,
+            array: array.to_path_buf(),
             steer: "auto".into(),
-            elevation: el_deg,
+            elevation: 20.0,
             kind: Kind::Superdirective {
                 min_white_noise_gain_db: 0.0,
             },
             white_noise_gain: 0.0,
             gain: 0.0,
             input: PathBuf::from("-"),
+            mute_playback,
         };
-        let (mut pcm_out, mut err_out) = (Vec::new(), Vec::new());
-        stream_io(&cfg, &mut Cursor::new(raw), &mut pcm_out, &mut err_out).unwrap();
+        let (mut pcm, mut err) = (Vec::new(), Vec::new());
+        stream_io(&cfg, &mut Cursor::new(raw), &mut pcm, &mut err).unwrap();
+        let lines = String::from_utf8(err).unwrap().lines().map(String::from).collect();
+        (pcm, lines)
+    }
+
+    /// The runs of output hops in which every sample is zero, as (first, end) hop numbers. The
+    /// output starts with hop 0 of the input, so these are input hop numbers too.
+    fn silent_hops(pcm: &[u8]) -> Vec<(usize, usize)> {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for (h, samples) in pcm.chunks(HOP * 2).enumerate() {
+            if samples.iter().all(|&b| b == 0) {
+                match runs.last_mut() {
+                    Some(run) if run.1 == h => run.1 = h + 1,
+                    _ => runs.push((h, h + 1)),
+                }
+            }
+        }
+        runs
+    }
+
+    /// A gate line as an interval that was silenced throughout reports it: no speech, no direction.
+    fn silenced(line: &str) -> String {
+        let mut s = line.replace("\"speech_active\": true", "\"speech_active\": false");
+        for key in ["\"azimuth\": ", "\"contrast\": "] {
+            let at = s.find(key).unwrap() + key.len();
+            let end = at + s[at..].find(',').unwrap();
+            s.replace_range(at..end, "null");
+        }
+        s
+    }
+
+    #[test]
+    fn stream_steers_towards_source_and_emits_pcm16_and_jsonl() {
+        let total_hops = 96usize; // 6 intervals * 16 hops = 1.536 s
+        let (pcm_out, lines) = run(&respeaker(), &take(total_hops, |_| false), false);
         assert_eq!(pcm_out.len(), (total_hops - 1) * HOP * 2);
 
-        let lines: Vec<&str> = std::str::from_utf8(&err_out).unwrap().lines().collect();
         assert_eq!(lines.len(), total_hops / INTERVAL);
         let last = lines.last().unwrap();
         assert!(last.contains("\"speech_active\": true"), "expected speech_active in {last}");
         assert!(last.contains("\"steer_deg\": 100.0"), "expected steer_deg 100.0 in {last}");
+    }
+
+    #[test]
+    fn mute_playback_silences_from_the_first_playing_hop_until_0_512_s_after_the_last() {
+        // the device plays in hops 56 to 71: silence from hop 56 to hop 71 + 32
+        let raw = take(160, |h| (56..72).contains(&h));
+        let (plain, plain_lines) = run(&respeaker(), &raw, false);
+        let (muted, lines) = run(&respeaker(), &raw, true);
+        assert_eq!(muted.len(), plain.len());
+        assert_eq!(muted.len(), 159 * HOP * 2);
+        assert_eq!(silent_hops(&plain), vec![]);
+        assert_eq!(silent_hops(&muted), vec![(56, 104)]);
+        let hop = HOP * 2;
+        assert_eq!(muted[..56 * hop], plain[..56 * hop]);
+        assert_eq!(muted[104 * hop..], plain[104 * hop..]);
+
+        // intervals 4 and 5 (hops 64 to 95) lie wholly inside the silence; 3 and 6 do not
+        assert_eq!((lines.len(), plain_lines.len()), (10, 10));
+        for (i, (line, plain_line)) in lines.iter().zip(&plain_lines).enumerate() {
+            if i == 4 || i == 5 {
+                assert!(plain_line.contains("\"speech_active\": true"), "{plain_line}");
+                assert!(line.contains("\"speech_active\": false"), "{line}");
+                assert!(line.contains("\"playback_active\": true"), "{line}");
+                assert_eq!(*line, silenced(plain_line));
+            } else {
+                assert_eq!(line, plain_line, "interval {i}");
+            }
+        }
+        assert!(lines[9].contains("\"speech_active\": true"), "{}", lines[9]);
+    }
+
+    #[test]
+    fn a_silenced_interval_reports_no_direction_even_where_the_ring_hold_has_ended() {
+        // the device plays in hops 48 to 63 (interval 3); the silence lasts to hop 95, so
+        // interval 5 is silenced throughout although the ring hold no longer covers it
+        let raw = take(160, |h| (48..64).contains(&h));
+        let (plain, plain_lines) = run(&respeaker(), &raw, false);
+        let (muted, lines) = run(&respeaker(), &raw, true);
+        assert_eq!(silent_hops(&muted), vec![(48, 96)]);
+        assert_eq!(muted.len(), plain.len());
+        assert!(plain_lines[5].contains("\"playback_active\": false"), "{}", plain_lines[5]);
+        assert!(!plain_lines[5].contains("\"azimuth\": null"), "{}", plain_lines[5]);
+        for (i, (line, plain_line)) in lines.iter().zip(&plain_lines).enumerate() {
+            if (3..=5).contains(&i) {
+                assert_eq!(*line, silenced(plain_line), "interval {i}");
+            } else {
+                assert_eq!(line, plain_line, "interval {i}");
+            }
+        }
+        assert!(lines[5].contains("\"azimuth\": null, \"contrast\": null"), "{}", lines[5]);
+    }
+
+    #[test]
+    fn the_interval_after_a_silenced_one_keeps_the_hangover_it_would_have_had() {
+        // the talker stops at hop 96, where interval 6 starts: its speech comes only from the
+        // hangover of interval 5, which the device's sound silenced throughout
+        let raw = take_talking(160, |h| (56..72).contains(&h), |h| (INTERVAL..96).contains(&h));
+        let (_, plain_lines) = run(&respeaker(), &raw, false);
+        let (_, lines) = run(&respeaker(), &raw, true);
+        assert!(plain_lines[6].contains("\"speech_active\": true"), "{}", plain_lines[6]);
+        assert!(plain_lines[7].contains("\"speech_active\": false"), "{}", plain_lines[7]);
+        for (i, (line, plain_line)) in lines.iter().zip(&plain_lines).enumerate() {
+            if i == 4 || i == 5 {
+                assert_eq!(*line, silenced(plain_line), "interval {i}");
+            } else {
+                assert_eq!(line, plain_line, "interval {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn playing_stretches_0_3_s_apart_are_muted_as_one_and_1_s_apart_as_two() {
+        // 19 hops (0.304 s) between the stretches: one silence to 32 hops after the second
+        let near = take(192, |h| (40..56).contains(&h) || (75..91).contains(&h));
+        assert_eq!(silent_hops(&run(&respeaker(), &near, true).0), vec![(40, 123)]);
+        // 63 hops (1.008 s) between them: two silences with sound between
+        let far = take(192, |h| (40..56).contains(&h) || (119..135).contains(&h));
+        assert_eq!(silent_hops(&run(&respeaker(), &far, true).0), vec![(40, 88), (119, 167)]);
+    }
+
+    #[test]
+    fn without_reference_channels_mute_playback_is_accepted_and_mutes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no-reference.toml");
+        let text = std::fs::read_to_string(respeaker()).unwrap();
+        assert!(text.contains("\nreference = [6, 7]\n"));
+        std::fs::write(&path, text.replace("\nreference = [6, 7]\n", "\n")).unwrap();
+        let raw = take(160, |h| (56..72).contains(&h));
+        let (plain, plain_lines) = run(&path, &raw, false);
+        let (muted, lines) = run(&path, &raw, true);
+        assert_eq!(silent_hops(&muted), vec![]);
+        assert_eq!((muted, lines), (plain, plain_lines));
     }
 }

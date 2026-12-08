@@ -16,6 +16,12 @@ Two-layer live conversation audio front end and conversation coach:
 - `arrays/`, `sim/`: array geometry descriptions and acoustic directivity simulations.
 - `docs/plan.md`, `docs/design.md`: front-end architecture and Live Conversation Coach specification (v0.4).
 
+## `earshot stream`
+
+`earshot stream --array <toml> [--steer auto|DEGREES] [--elevation <deg>] [--kind superdirective|delay-sum] [--white-noise-gain <dB>] [--gain <dB>] [--input <path>|-] [--mute-playback]` reads continuous raw interleaved frames (standard input by default) and writes the beam to standard output as 16 kHz mono PCM16. On standard error it writes one JSON gate line for each 0.256 s interval: `t`, `speech_active`, `echo_residual_ok`, `playback_active`, `azimuth`, `contrast`, `steer_deg`, `level_db`.
+
+- `--mute-playback`: silence while the device's own speaker plays. A hop (16 ms) plays when a reference channel of the array description is above 1e-4 in any of its frames. The output is zero from the first playing hop until 0.512 s after the last, and keeps its length, so the stream keeps its timing. The gate line of an interval that was silenced throughout has `"speech_active": false` and no azimuth; `playback_active` and all other lines are as without the option. With an array description that has no reference channels, nothing is muted.
+
 ## `coach` CLI Subcommands
 
 Install/sync Python dependencies with `uv sync --frozen`, then invoke `uv run coach <subcommand>`:
